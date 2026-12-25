@@ -1381,7 +1381,8 @@ struct GlEs3Canvas::Impl {
     keel::String glRenderer;
 
     [[nodiscard]] bool HasStencilOps() const noexcept {
-        return stencilBits > 0 && gl.ColorMask && gl.StencilFunc && gl.StencilOp && gl.StencilMask;
+        const bool targetHasStencil = (activeTargetFbo == 0u) || activeTargetHasStencil;
+        return stencilBits > 0 && targetHasStencil && gl.ColorMask && gl.StencilFunc && gl.StencilOp && gl.StencilMask;
     }
 
     GLuint rectProg{0};
@@ -1583,18 +1584,35 @@ struct GlEs3Canvas::Impl {
     struct CachedGpuLayer {
         GLuint fbo{0};
         GLuint tex{0};
+        GLuint stencilRbo{0};
         keel::u32 capW{0};
         keel::u32 capH{0};
         keel::u32 activeW{0};
         keel::u32 activeH{0};
         keel::u64 stateHash{0};
-        keel::u64 lastUsedFrame{0};
+        mutable keel::u64 lastUsedFrame{0};
         bool valid{false};
     };
-    static constexpr keel::usize kMaxCachedLayers = 32u;
+    static constexpr keel::usize kMaxCachedLayers = 256u;
     static constexpr keel::u64 kMaxCachedLayerBytes = 256u * 1024u * 1024u;
     static constexpr keel::u64 kCachedLayerIdleFrames = 120u;
     keel::HashMap<keel::u64, CachedGpuLayer> layerCache;
+    keel::u64 cachedLayerBytes{0};
+    bool activeTargetHasStencil{false};
+
+    // Retained raster pixel texture cache (LRU-bounded, zero FBO overhead)
+    struct CachedPixelTex {
+        GLuint texId{0};
+        keel::u32 width{0};
+        keel::u32 height{0};
+        keel::u64 generation{0};
+        mutable keel::u64 lastUsedFrame{0};
+    };
+    static constexpr keel::usize kMaxCachedPixelTextures = 512u;
+    static constexpr keel::u64 kMaxCachedPixelBytes = 128u * 1024u * 1024u;
+    static constexpr keel::u64 kCachedPixelIdleFrames = 120u;
+    keel::HashMap<keel::u64, CachedPixelTex> pixelTexCache;
+    keel::u64 cachedPixelBytes{0};
 
     [[nodiscard]] GLuint CurrentDrawFbo() const noexcept {
         return renderingToSceneFbo ? sceneFbo : activeTargetFbo;
@@ -2689,6 +2707,14 @@ struct GlEs3Canvas::Impl {
     }
 
     void FreeLayerGpu(CachedGpuLayer& l) noexcept {
+        const keel::u64 bytes = keel::u64(l.capW) * keel::u64(l.capH) * 4u;
+        if (bytes > 0u) {
+            cachedLayerBytes = (cachedLayerBytes >= bytes) ? (cachedLayerBytes - bytes) : 0u;
+        }
+        if (gl.DeleteRenderbuffers && l.stencilRbo != 0u) {
+            gl.DeleteRenderbuffers(1, &l.stencilRbo);
+            l.stencilRbo = 0u;
+        }
         if (gl.DeleteFramebuffers && l.fbo != 0u) {
             gl.DeleteFramebuffers(1, &l.fbo);
             l.fbo = 0u;
@@ -2707,23 +2733,17 @@ struct GlEs3Canvas::Impl {
             FreeLayerGpu(l);
         }
         layerCache.clear();
+        cachedLayerBytes = 0u;
     }
 
     void EvictLayersIfNeeded(keel::u64 incomingBytes) noexcept {
-        auto totalBytes = [&]() noexcept -> keel::u64 {
-            keel::u64 sum = 0u;
-            for (auto [k, l] : layerCache) {
-                keel::unused(k);
-                sum += keel::u64(l.capW) * keel::u64(l.capH) * 4u;
-            }
-            return sum;
-        };
-        while ((layerCache.size() >= kMaxCachedLayers || (totalBytes() + incomingBytes) > kMaxCachedLayerBytes) &&
+        while ((layerCache.size() >= kMaxCachedLayers || (cachedLayerBytes + incomingBytes) > kMaxCachedLayerBytes) &&
                !layerCache.empty()) {
             keel::u64 oldestKey = 0u;
             keel::u64 oldestFrame = keel::Limits<keel::u64>::kMax;
             bool found = false;
             for (auto [k, l] : layerCache) {
+                if (l.lastUsedFrame == frameCounter) continue;
                 if (!found || l.lastUsedFrame < oldestFrame) {
                     oldestKey = k;
                     oldestFrame = l.lastUsedFrame;
@@ -2738,11 +2758,89 @@ struct GlEs3Canvas::Impl {
         }
     }
 
+    void FreePixelTex(CachedPixelTex& p) noexcept {
+        const keel::u64 bytes = keel::u64(p.width) * keel::u64(p.height) * 4u;
+        if (bytes > 0u) {
+            cachedPixelBytes = (cachedPixelBytes >= bytes) ? (cachedPixelBytes - bytes) : 0u;
+        }
+        if (gl.DeleteTextures && p.texId != 0u) {
+            gl.DeleteTextures(1, &p.texId);
+            p.texId = 0u;
+        }
+        p.width = p.height = 0u;
+        p.generation = 0u;
+    }
+
+    void ReleasePixelTexCache() noexcept {
+        for (auto [k, p] : pixelTexCache) {
+            keel::unused(k);
+            FreePixelTex(p);
+        }
+        pixelTexCache.clear();
+        cachedPixelBytes = 0u;
+    }
+
+    void EvictPixelTexIfNeeded(keel::u64 incomingBytes) noexcept {
+        while ((pixelTexCache.size() >= kMaxCachedPixelTextures ||
+                (cachedPixelBytes + incomingBytes) > kMaxCachedPixelBytes) &&
+               !pixelTexCache.empty()) {
+            keel::u64 oldestKey = 0u;
+            keel::u64 oldestFrame = keel::Limits<keel::u64>::kMax;
+            bool found = false;
+            for (auto [k, p] : pixelTexCache) {
+                if (p.lastUsedFrame == frameCounter) continue;
+                if (!found || p.lastUsedFrame < oldestFrame) {
+                    oldestKey = k;
+                    oldestFrame = p.lastUsedFrame;
+                    found = true;
+                }
+            }
+            if (!found) break;
+            if (auto* victim = pixelTexCache.get(oldestKey)) {
+                FreePixelTex(*victim);
+            }
+            pixelTexCache.remove(oldestKey);
+        }
+    }
+
+    void SweepIdleCaches() noexcept {
+        if (!initialized) return;
+        if (!layerCache.empty()) {
+            keel::Array<keel::u64> staleLayers;
+            for (const auto& [lk, lv] : layerCache) {
+                if (lv.lastUsedFrame + kCachedLayerIdleFrames < frameCounter) {
+                    staleLayers.push_back(lk);
+                }
+            }
+            for (keel::u64 lk : staleLayers) {
+                if (auto* victim = layerCache.get(lk)) {
+                    FreeLayerGpu(*victim);
+                }
+                layerCache.remove(lk);
+            }
+        }
+        if (!pixelTexCache.empty()) {
+            keel::Array<keel::u64> stalePx;
+            for (const auto& [pk, pv] : pixelTexCache) {
+                if (pv.lastUsedFrame + kCachedPixelIdleFrames < frameCounter) {
+                    stalePx.push_back(pk);
+                }
+            }
+            for (keel::u64 pk : stalePx) {
+                if (auto* victim = pixelTexCache.get(pk)) {
+                    FreePixelTex(*victim);
+                }
+                pixelTexCache.remove(pk);
+            }
+        }
+    }
+
     void Shutdown() noexcept {
         if (!initialized && rectProg == 0u && quadProg == 0u && triProg == 0u) {
             return;
         }
         ReleaseLayerCache();
+        ReleasePixelTexCache();
         Release3dAll();
         ReleaseGpuPassCaches();
         ReleaseImageCache();
@@ -3944,6 +4042,7 @@ void GlEs3Canvas::Begin(keel::u32 width, keel::u32 height, keel::f32 scale) {
     m_impl->gradReadyThisFlush = false;
     m_impl->renderingToSceneFbo = false;
     m_impl->activeTargetFbo = 0u;
+    m_impl->activeTargetHasStencil = false;
     m_impl->blurValid = false;
     m_impl->backdropDirtyAny = false;
     m_impl->dirtyBackdropPx = Rect{};
@@ -3989,6 +4088,9 @@ void GlEs3Canvas::End() {
     }
     m_impl->gl.Disable(kGlScissorTest);
     m_impl->EndTimerQuery();
+    if ((m_impl->frameCounter & 63u) == 0u) {
+        m_impl->SweepIdleCaches();
+    }
 }
 
 keel::f32 GlEs3Canvas::GetScale() const noexcept {
@@ -4827,7 +4929,9 @@ bool GlEs3Canvas::IsCachedLayerValid(
     const keel::f32 s = (scale > 0.0f) ? scale : 1.0f;
     const keel::u32 pw = keel::as<keel::u32>(keel::max(1, keel::round_i32(logicalSize.x * s)));
     const keel::u32 ph = keel::as<keel::u32>(keel::max(1, keel::round_i32(logicalSize.y * s)));
-    return entry->activeW == pw && entry->activeH == ph;
+    if (entry->activeW != pw || entry->activeH != ph) return false;
+    entry->lastUsedFrame = m_impl->frameCounter;
+    return true;
 }
 
 bool GlEs3Canvas::DrawCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Rect destRect) {
@@ -4868,6 +4972,7 @@ bool GlEs3Canvas::IsCachedLayerValidScaled(
     }
     if (outBakedPxW != nullptr) *outBakedPxW = entry->activeW;
     if (outBakedPxH != nullptr) *outBakedPxH = entry->activeH;
+    entry->lastUsedFrame = m_impl->frameCounter;
     return true;
 }
 
@@ -4938,17 +5043,33 @@ bool GlEs3Canvas::BakeCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Vec2 
     }
     if (!entry) return false;
 
-    const bool needAlloc = (entry->fbo == 0u || entry->tex == 0u || pw > entry->capW || ph > entry->capH);
+    bool hasFilledPath = false;
+    if (m_impl->stencilBits > 0) {
+        for (const DrawCommand& cmd : localCommands.Commands()) {
+            if (cmd.type == DrawCommandType::DrawPath && cmd.payload != nullptr) {
+                const auto* pp = static_cast<const DrawPathPayload*>(cmd.payload);
+                if (pp->paint.renderFill && pp->paint.fillColor.a > 0u) {
+                    hasFilledPath = true;
+                    break;
+                }
+            }
+        }
+    }
+    const bool wantStencil = hasFilledPath && (m_impl->stencilBits > 0);
+
+    const bool needAlloc = (entry->fbo == 0u || entry->tex == 0u || pw > entry->capW || ph > entry->capH ||
+                            (wantStencil && entry->stencilRbo == 0u));
     if (needAlloc) {
         m_impl->FreeLayerGpu(*entry);
         const keel::u32 capW = ((pw + 127u) & ~127u);
         const keel::u32 capH = ((ph + 127u) & ~127u);
-        if (!m_impl->CreateColorFbo(entry->fbo, entry->tex, capW, capH, nullptr)) {
+        if (!m_impl->CreateColorFbo(entry->fbo, entry->tex, capW, capH, wantStencil ? &entry->stencilRbo : nullptr)) {
             m_impl->FreeLayerGpu(*entry);
             return false;
         }
         entry->capW = capW;
         entry->capH = capH;
+        m_impl->cachedLayerBytes += keel::u64(capW) * keel::u64(capH) * 4u;
     }
 
     // Save outer canvas state so baking is 100% isolated from caller transforms/clips/FBOs
@@ -4963,6 +5084,7 @@ bool GlEs3Canvas::BakeCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Vec2 
     auto savedRoundedTable = keel::move(m_impl->roundedClipTable);
     const bool savedSceneFbo = m_impl->renderingToSceneFbo;
     const GLuint savedTargetFbo = m_impl->activeTargetFbo;
+    const bool savedTargetStencil = m_impl->activeTargetHasStencil;
     const auto savedScissor = m_impl->curScissor;
     const keel::u16 savedRoundedIdx = m_impl->curRoundedClipIdx;
 
@@ -4980,6 +5102,7 @@ bool GlEs3Canvas::BakeCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Vec2 
     m_impl->curRoundedClipIdx = 0u;
     m_impl->renderingToSceneFbo = false;
     m_impl->activeTargetFbo = entry->fbo;
+    m_impl->activeTargetHasStencil = (entry->stencilRbo != 0u);
     m_impl->RefreshClipState();
 
     gl.BindFramebuffer(kGlFramebuffer, entry->fbo);
@@ -4988,7 +5111,13 @@ bool GlEs3Canvas::BakeCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Vec2 
     gl.Disable(kGlDepthTest);
     gl.Disable(kGlStencilTest);
     gl.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    gl.Clear(kGlColorBufferBit);
+    if (entry->stencilRbo != 0u) {
+        if (gl.StencilMask) gl.StencilMask(0xFFu);
+        if (gl.ClearStencil) gl.ClearStencil(0);
+        gl.Clear(kGlColorBufferBit | kGlStencilBufferBit);
+    } else {
+        gl.Clear(kGlColorBufferBit);
+    }
     gl.Enable(kGlBlend);
     gl.BlendEquation(kGlFuncAdd);
     gl.BlendFuncSeparate(kGlSrcAlpha, kGlOneMinusSrcAlpha, kGlOne, kGlOneMinusSrcAlpha);
@@ -5009,6 +5138,7 @@ bool GlEs3Canvas::BakeCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Vec2 
     m_impl->curRoundedClipIdx = savedRoundedIdx;
     m_impl->renderingToSceneFbo = savedSceneFbo;
     m_impl->activeTargetFbo = savedTargetFbo;
+    m_impl->activeTargetHasStencil = savedTargetStencil;
     m_impl->curScissor = savedScissor;
     m_impl->RefreshClipState();
 
@@ -5132,7 +5262,7 @@ void GlEs3Canvas::DrawPath(const VectorPath& path, const PathPaint& paint) {
 
         if (!fillPolys.empty()) {
             const bool useStencil = m_impl->HasStencilOps() &&
-                (paint.fillRule == FillRule::EvenOdd || fillPolys.size() > 1u);
+                (paint.fillRule == FillRule::EvenOdd || fillPolys.size() > 1u || fillPolys[0].size() > 24u);
 
             if (fillPolys.size() == 1u && fillPolys[0].size() == 3u) {
                 const auto& tri = fillPolys[0];
@@ -5414,6 +5544,138 @@ bool GlEs3Canvas::DrawPixels(
     return true;
 }
 
+bool GlEs3Canvas::IsCachedPixelsValid(
+    keel::u64 cacheKey,
+    keel::u64 generation,
+    keel::u32 width,
+    keel::u32 height
+) const noexcept {
+    if (cacheKey == 0u || !m_impl || !m_impl->initialized) {
+        return false;
+    }
+    const auto* entry = m_impl->pixelTexCache.get(cacheKey);
+    if (!entry || entry->texId == 0u || entry->width == 0u || entry->height == 0u ||
+        entry->generation != generation) {
+        return false;
+    }
+    if ((width != 0u && entry->width != width) || (height != 0u && entry->height != height)) {
+        return false;
+    }
+    entry->lastUsedFrame = m_impl->frameCounter;
+    return true;
+}
+
+bool GlEs3Canvas::DrawCachedPixels(
+    keel::u64 cacheKey,
+    keel::u64 generation,
+    PixelRef pixels,
+    Rect destRect,
+    keel::f32 cornerRadius,
+    keel::u8 opacity
+) {
+    if (cacheKey == 0u) {
+        return DrawPixels(pixels, destRect, cornerRadius, opacity);
+    }
+    if (!m_impl || !m_impl->initialized || opacity == 0u ||
+        destRect.w <= 0.0f || destRect.h <= 0.0f) {
+        return false;
+    }
+
+    auto* entry = m_impl->pixelTexCache.get(cacheKey);
+    const bool hit = (entry != nullptr && entry->texId != 0u &&
+                      entry->width > 0u && entry->height > 0u &&
+                      entry->generation == generation &&
+                      (pixels.Empty() || (entry->width == pixels.Width() && entry->height == pixels.Height())));
+
+    if (!hit) {
+        if (pixels.Empty()) {
+            return false;
+        }
+        const keel::u32 w = pixels.Width();
+        const keel::u32 h = pixels.Height();
+        const keel::u64 newBytes = keel::u64(w) * keel::u64(h) * 4u;
+        if (!entry) {
+            m_impl->EvictPixelTexIfNeeded(newBytes);
+            m_impl->pixelTexCache.put(cacheKey, Impl::CachedPixelTex{});
+            entry = m_impl->pixelTexCache.get(cacheKey);
+        }
+        if (!entry) {
+            return DrawPixels(pixels, destRect, cornerRadius, opacity);
+        }
+
+        // Flush only if this exact texture was already referenced in a pending batch this frame.
+        if (entry->texId != 0u && entry->lastUsedFrame == m_impl->frameCounter) {
+            m_impl->FlushAll();
+        }
+
+        keel::Array<keel::u32> packed;
+        const keel::u32* uploadPtr = pixels.Data();
+        if (pixels.RowStride() != w) {
+            packed.resize(keel::as<keel::usize>(w) * h);
+            for (keel::u32 y = 0u; y < h; ++y) {
+                const auto row = pixels.Row(y);
+                keel::mem_copy(packed.data() + keel::as<keel::usize>(y) * w, row.data(), keel::as<keel::usize>(w) * sizeof(keel::u32));
+            }
+            uploadPtr = packed.data();
+        }
+
+        auto& gl = m_impl->gl;
+        if (entry->texId == 0u) {
+            gl.GenTextures(1, &entry->texId);
+        }
+        gl.ActiveTexture(kGlTexture0);
+        gl.BindTexture(kGlTexture2D, entry->texId);
+        gl.TexParameteri(kGlTexture2D, kGlTextureMinFilter, keel::as<GLint>(kGlLinear));
+        gl.TexParameteri(kGlTexture2D, kGlTextureMagFilter, keel::as<GLint>(kGlLinear));
+        gl.TexParameteri(kGlTexture2D, kGlTextureWrapS, keel::as<GLint>(kGlClampToEdge));
+        gl.TexParameteri(kGlTexture2D, kGlTextureWrapT, keel::as<GLint>(kGlClampToEdge));
+        gl.PixelStorei(kGlUnpackAlignment, 4);
+
+        const keel::u64 oldBytes = keel::u64(entry->width) * keel::u64(entry->height) * 4u;
+        if (entry->width != w || entry->height != h) {
+            gl.TexImage2D(
+                kGlTexture2D,
+                0,
+                keel::as<GLint>(kGlRgba8),
+                keel::as<GLsizei>(w),
+                keel::as<GLsizei>(h),
+                0,
+                kGlRgba,
+                kGlUnsignedByte,
+                uploadPtr
+            );
+            m_impl->cachedPixelBytes = (m_impl->cachedPixelBytes >= oldBytes ? (m_impl->cachedPixelBytes - oldBytes) : 0u) + newBytes;
+            entry->width = w;
+            entry->height = h;
+        } else {
+            gl.TexSubImage2D(
+                kGlTexture2D,
+                0,
+                0,
+                0,
+                keel::as<GLsizei>(w),
+                keel::as<GLsizei>(h),
+                kGlRgba,
+                kGlUnsignedByte,
+                uploadPtr
+            );
+        }
+        entry->generation = generation;
+    }
+
+    entry->lastUsedFrame = m_impl->frameCounter;
+    const keel::f32 eff = m_impl->EffScale();
+    const Rect pr = m_impl->PxRect(destRect);
+    m_impl->PushQuad(QuadInstance{
+        pr.x, pr.y, pr.w, pr.h,
+        0.0f, 0.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f, opacity / 255.0f,
+        0.0f, 0.0f, 0.0f, 0.0f,
+        keel::max(0.0f, cornerRadius * eff), 0.0f, kModeTexture, kTexModeStraight
+    }, entry->texId);
+    return true;
+}
+
 void GlEs3Canvas::DrawTexture(
     keel::u64 textureId,
     Rect destRect,
@@ -5686,22 +5948,7 @@ void GlEs3Canvas::TrimCaches() noexcept {
         m_impl->last3dUsedFrame + 2u < m_impl->frameCounter) {
         m_impl->Release3dFbos();
     }
-    if (m_impl->initialized && !m_impl->layerCache.empty()) {
-        keel::SmallArray<keel::u64, Impl::kMaxCachedLayers> staleLayers;
-        for (const auto& [lk, lv] : m_impl->layerCache) {
-            if (lv.lastUsedFrame + Impl::kCachedLayerIdleFrames < m_impl->frameCounter) {
-                if (staleLayers.size() < staleLayers.capacity()) {
-                    staleLayers.push_back(lk);
-                }
-            }
-        }
-        for (keel::u64 lk : staleLayers) {
-            if (auto* victim = m_impl->layerCache.get(lk)) {
-                m_impl->FreeLayerGpu(*victim);
-            }
-            m_impl->layerCache.remove(lk);
-        }
-    }
+    m_impl->SweepIdleCaches();
 
     // Evict GPU shader textures for widgets that are no longer active on screen
     if (m_impl->initialized && !m_impl->gpuWidgetTex.empty()) {
