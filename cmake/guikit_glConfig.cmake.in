@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(guikit REQUIRED)
+
+if (@GUIKIT_GL_HAS_TEXT@)
+    find_dependency(guikit_text REQUIRED)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/guikitGlTargets.cmake")
+check_required_components(guikit_gl)
