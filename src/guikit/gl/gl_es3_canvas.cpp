@@ -1300,12 +1300,13 @@ void main() {
     return !(hasNeg && hasPos);
 }
 
+template <typename OutContainer>
 void FlattenCubicBezier(
     Vec2 p0,
     Vec2 p1,
     Vec2 p2,
     Vec2 p3,
-    keel::Array<Vec2>& outPts,
+    OutContainer& outPts,
     keel::f32 flatnessPx = 0.6f
 ) {
     const keel::f32 dx = p3.x - p0.x;
@@ -5172,6 +5173,69 @@ void GlEs3Canvas::DrawPath(const VectorPath& path, const PathPaint& paint) {
     const bool doStroke = paint.renderStroke && paint.strokeColor.a > 0u && paint.strokeWidthPx > 0.0f;
     if (!doFill && !doStroke) return;
 
+    const bool isDashedStroke = paint.dashed && paint.dashOnPx > 0.0f && paint.dashOffPx > 0.0f;
+    if (!doFill && doStroke && !isDashedStroke) {
+        keel::usize ptIdx = 0u;
+        const keel::usize numPts = path.points.size();
+        bool hasSubpath = false;
+        keel::usize subPtCount = 0u;
+        Vec2 startPt{};
+        Vec2 curPt{};
+        for (PathVerb verb : path.verbs) {
+            switch (verb) {
+                case PathVerb::MoveTo:
+                    if (ptIdx < numPts) {
+                        startPt = curPt = path.points[ptIdx++];
+                        hasSubpath = true;
+                        subPtCount = 1u;
+                    } else {
+                        hasSubpath = false;
+                        subPtCount = 0u;
+                    }
+                    break;
+                case PathVerb::LineTo:
+                    if (ptIdx < numPts) {
+                        const Vec2 nextPt = path.points[ptIdx++];
+                        if (hasSubpath) {
+                            DrawLine(curPt, nextPt, paint.strokeColor, paint.strokeWidthPx);
+                            curPt = nextPt;
+                            ++subPtCount;
+                        } else {
+                            startPt = curPt = nextPt;
+                            hasSubpath = true;
+                            subPtCount = 1u;
+                        }
+                    }
+                    break;
+                case PathVerb::CubicTo:
+                    if (ptIdx + 2u < numPts && hasSubpath) {
+                        const Vec2 c1 = path.points[ptIdx];
+                        const Vec2 c2 = path.points[ptIdx + 1u];
+                        const Vec2 p3 = path.points[ptIdx + 2u];
+                        ptIdx += 3u;
+                        keel::SmallArray<Vec2, 32> cubicPts;
+                        FlattenCubicBezier(curPt, c1, c2, p3, cubicPts);
+                        for (const Vec2& nextPt : cubicPts) {
+                            DrawLine(curPt, nextPt, paint.strokeColor, paint.strokeWidthPx);
+                            curPt = nextPt;
+                            ++subPtCount;
+                        }
+                    } else {
+                        ptIdx = keel::min(ptIdx + 3u, numPts);
+                    }
+                    break;
+                case PathVerb::Close:
+                    if (hasSubpath && subPtCount >= 2u) {
+                        DrawLine(curPt, startPt, paint.strokeColor, paint.strokeWidthPx);
+                    }
+                    hasSubpath = false;
+                    subPtCount = 0u;
+                    break;
+            }
+        }
+        return;
+    }
+
     struct Subpath {
         keel::Array<Vec2> pts;
         bool closed{false};
@@ -5194,11 +5258,15 @@ void GlEs3Canvas::DrawPath(const VectorPath& path, const PathPaint& paint) {
             case PathVerb::MoveTo:
                 commitSubpath();
                 if (ptIdx < numPts) {
+                    cur.pts.reserve(keel::min<keel::usize>(numPts - ptIdx, 256u));
                     cur.pts.push_back(path.points[ptIdx++]);
                 }
                 break;
             case PathVerb::LineTo:
                 if (ptIdx < numPts) {
+                    if (cur.pts.empty()) {
+                        cur.pts.reserve(keel::min<keel::usize>(numPts - ptIdx, 256u));
+                    }
                     cur.pts.push_back(path.points[ptIdx++]);
                 }
                 break;
