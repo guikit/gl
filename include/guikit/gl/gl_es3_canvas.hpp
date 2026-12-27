@@ -214,6 +214,13 @@ public:
     bool DrawGpuShaderPass(const GpuShaderPassDesc& pass, bool punchHole = true) override;
 
     void TrimCaches() noexcept override;
+    [[nodiscard]] bool ReadPixelsRgba(
+        keel::u32 x,
+        keel::u32 y,
+        keel::u32 w,
+        keel::u32 h,
+        keel::MutArrayRef<keel::u32> outRgba
+    ) override;
     [[nodiscard]] keel::Optional<keel::f32> GetLastGpuFrameTimeMs() const noexcept override;
 
     [[nodiscard]] keel::StringRef GetTextEngineName() const noexcept override;

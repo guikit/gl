@@ -6066,6 +6066,55 @@ keel::Optional<keel::f32> GlEs3Canvas::GetLastGpuFrameTimeMs() const noexcept {
     return keel::kNullOpt;
 }
 
+bool GlEs3Canvas::ReadPixelsRgba(
+    keel::u32 x,
+    keel::u32 y,
+    keel::u32 w,
+    keel::u32 h,
+    keel::MutArrayRef<keel::u32> outRgba
+) {
+    if (!m_impl || !m_impl->initialized || !m_impl->gl.ReadPixels || w == 0u || h == 0u) {
+        return false;
+    }
+    if (x >= m_impl->fbWidth || y >= m_impl->fbHeight) return false;
+    const keel::u32 cw = keel::min(w, m_impl->fbWidth - x);
+    const keel::u32 ch = keel::min(h, m_impl->fbHeight - y);
+    const keel::usize needed = keel::as<keel::usize>(cw) * keel::as<keel::usize>(ch);
+    if (outRgba.size() < needed) return false;
+
+    m_impl->FlushAll();
+    const bool flipY = (m_impl->activeTargetFbo == 0u);
+    const GLint glY = flipY
+        ? keel::as<GLint>(m_impl->fbHeight - (y + ch))
+        : keel::as<GLint>(y);
+
+    if (m_impl->gl.BindFramebuffer) {
+        m_impl->gl.BindFramebuffer(kGlReadFramebuffer, m_impl->activeTargetFbo);
+    }
+    m_impl->gl.PixelStorei(0x0D05u /* GL_PACK_ALIGNMENT */, 4);
+    m_impl->gl.ReadPixels(
+        keel::as<GLint>(x),
+        glY,
+        keel::as<GLsizei>(cw),
+        keel::as<GLsizei>(ch),
+        kGlRgba,
+        kGlUnsignedByte,
+        outRgba.data()
+    );
+    if (flipY && ch > 1u) {
+        for (keel::u32 row = 0u; row < ch / 2u; ++row) {
+            keel::u32* top = outRgba.data() + keel::as<keel::usize>(row) * cw;
+            keel::u32* bot = outRgba.data() + keel::as<keel::usize>(ch - 1u - row) * cw;
+            for (keel::u32 col = 0u; col < cw; ++col) {
+                const keel::u32 tmp = top[col];
+                top[col] = bot[col];
+                bot[col] = tmp;
+            }
+        }
+    }
+    return true;
+}
+
 keel::StringRef GlEs3Canvas::GetTextEngineName() const noexcept {
 #if defined(GUIKIT_HAS_FREETYPE) && GUIKIT_HAS_FREETYPE
     return "FreeType (GPU Atlas + LCD)";

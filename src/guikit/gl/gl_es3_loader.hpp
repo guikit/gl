@@ -154,6 +154,7 @@ struct GlEs3Api {
     using PfnBlendColor = void(GUIKIT_GL_APIENTRY*)(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
     using PfnBlendEquation = void(GUIKIT_GL_APIENTRY*)(GLenum mode);
     using PfnPixelStorei = void(GUIKIT_GL_APIENTRY*)(GLenum pname, GLint param);
+    using PfnReadPixels = void(GUIKIT_GL_APIENTRY*)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels);
 
     using PfnCreateShader = GLuint(GUIKIT_GL_APIENTRY*)(GLenum type);
     using PfnShaderSource = void(GUIKIT_GL_APIENTRY*)(GLuint shader, GLsizei count, const GLchar* const* str, const GLint* len);
@@ -248,6 +249,7 @@ struct GlEs3Api {
     PfnBlendColor BlendColor{nullptr};
     PfnBlendEquation BlendEquation{nullptr};
     PfnPixelStorei PixelStorei{nullptr};
+    PfnReadPixels ReadPixels{nullptr};
 
     PfnCreateShader CreateShader{nullptr};
     PfnShaderSource ShaderSource{nullptr};
@@ -438,6 +440,7 @@ struct GlEs3Api {
         TexImage2D = ::glTexImage2D;
         TexSubImage2D = ::glTexSubImage2D;
         DeleteTextures = ::glDeleteTextures;
+        ReadPixels = ::glReadPixels;
 
         GenFramebuffers = ::glGenFramebuffers;
         DeleteFramebuffers = ::glDeleteFramebuffers;
@@ -489,6 +492,7 @@ struct GlEs3Api {
         ok = LoadFn(procLoader, "glBlendColor", BlendColor) && ok;
         ok = LoadFn(procLoader, "glBlendEquation", BlendEquation) && ok;
         ok = LoadFn(procLoader, "glPixelStorei", PixelStorei) && ok;
+        keel::discard(LoadFn(procLoader, "glReadPixels", ReadPixels));
 
         ok = LoadFn(procLoader, "glCreateShader", CreateShader) && ok;
         ok = LoadFn(procLoader, "glShaderSource", ShaderSource) && ok;
