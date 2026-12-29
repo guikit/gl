@@ -4322,11 +4322,11 @@ void GlEs3Canvas::DrawGradientRoundRect(
     const Gradient& fill,
     Color stroke,
     keel::f32 strokeWidth,
-    const Gradient* strokeGradient
+    keel::Optional<const Gradient&> strokeGradient
 ) {
     if (!m_impl || !m_impl->initialized || rect.w <= 0.0f || rect.h <= 0.0f) return;
     const bool hasFill = fill.HasVisibleColor();
-    const bool hasStrokeGrad = (strokeGradient != nullptr && strokeGradient->HasVisibleColor());
+    const bool hasStrokeGrad = (strokeGradient.has_value() && strokeGradient->HasVisibleColor());
     const bool hasStroke = (strokeWidth > 0.0f) && (stroke.a > 0u || hasStrokeGrad);
     if (!hasFill && !hasStroke) return;
 
@@ -4962,8 +4962,8 @@ bool GlEs3Canvas::DrawCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Rect 
 bool GlEs3Canvas::IsCachedLayerValidScaled(
     keel::u64 layerKey,
     keel::u64 stateHash,
-    keel::u32* outBakedPxW,
-    keel::u32* outBakedPxH
+    keel::ValueSink<keel::u32> outBakedPxW,
+    keel::ValueSink<keel::u32> outBakedPxH
 ) const noexcept {
     if (!m_impl || !m_impl->initialized || !m_impl->fboSupported) return false;
     const auto* entry = m_impl->layerCache.get(layerKey);
@@ -4971,8 +4971,8 @@ bool GlEs3Canvas::IsCachedLayerValidScaled(
         entry->activeW == 0u || entry->activeH == 0u) {
         return false;
     }
-    if (outBakedPxW != nullptr) *outBakedPxW = entry->activeW;
-    if (outBakedPxH != nullptr) *outBakedPxH = entry->activeH;
+    outBakedPxW.set(entry->activeW);
+    outBakedPxH.set(entry->activeH);
     entry->lastUsedFrame = m_impl->frameCounter;
     return true;
 }
